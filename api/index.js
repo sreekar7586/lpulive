@@ -1,57 +1,45 @@
-// Vercel Serverless API Handler
+// MongoDB-based Serverless API for Vercel
 const express = require('express');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
-const bcryptjs = require('bcryptjs');
-const fs = require('fs');
-const path = require('path');
+const bcrypt = require('bcryptjs');
+const { MongoClient, ObjectId } = require('mongodb');
 
 const app = express();
 
 const JWT_SECRET = process.env.JWT_SECRET || 'lpu-live-secret-key-2025';
+const MONGODB_URI = process.env.MONGODB_URI;
 const ADMIN_REG_NUMBER = '12309972';
 
 // Middleware
-app.use(cors());
-app.use(express.json());
+app.use(cors({
+  origin: '*',
+  credentials: true
+}));
+// Increase JSON payload limit for file uploads (base64)
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
-// Helper functions for CSV operations
-function readCSV(filePath) {
-  try {
-    if (!fs.existsSync(filePath)) {
-      return [];
-    }
-    const content = fs.readFileSync(filePath, 'utf-8');
-    const lines = content.trim().split('\n');
-    if (lines.length <= 1) return [];
-    
-    const headers = lines[0].split(',');
-    return lines.slice(1).map(line => {
-      const values = line.split(',');
-      const obj = {};
-      headers.forEach((header, index) => {
-        obj[header] = values[index] || '';
-      });
-      return obj;
-    });
-  } catch (error) {
-    console.error('Error reading CSV:', error);
-    return [];
+// MongoDB connection with caching
+let cachedClient = null;
+let cachedDb = null;
+
+async function connectToDatabase() {
+  if (cachedClient && cachedDb) {
+    return { client: cachedClient, db: cachedDb };
   }
-}
 
-function writeCSV(filePath, headers, data) {
-  const rows = [headers.join(',')];
-  data.forEach(item => {
-    const values = headers.map(h => (item[h] || '').toString().replace(/,/g, ';'));
-    rows.push(values.join(','));
-  });
-  fs.writeFileSync(filePath, rows.join('\n'));
-}
+  if (!MONGODB_URI) {
+    throw new Error('MONGODB_URI environment variable is not set');
+  }
 
-function appendToCSV(filePath, headers, item) {
-  const values = headers.map(h => (item[h] || '').toString().replace(/,/g, ';'));
-  fs.appendFileSync(filePath, '\n' + values.join(','));
+  const client = await MongoClient.connect(MONGODB_URI);
+  const db = client.db('lpulive');
+
+  cachedClient = client;
+  cachedDb = db;
+
+  return { client, db };
 }
 
 // Authentication middleware
@@ -72,23 +60,11 @@ const authenticateToken = (req, res, next) => {
   });
 };
 
-// File paths - using /tmp for Vercel serverless
-const DATA_DIR = process.env.VERCEL ? '/tmp/data' : path.join(__dirname, '../data');
-const CHATS_FILE = path.join(DATA_DIR, 'chats.csv');
-const MESSAGES_FILE = path.join(DATA_DIR, 'messages.csv');
-const USERS_FILE = path.join(DATA_DIR, 'users.csv');
-const GROUPS_FILE = path.join(DATA_DIR, 'groups.csv');
-const UNIVERSITY_GROUPS_FILE = path.join(DATA_DIR, 'university_groups.csv');
-const ANNOUNCEMENTS_FILE = path.join(DATA_DIR, 'announcements.csv');
-
-// Ensure data directory exists
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-
-// Load student data
+// Load student data (embedded or from JSON)
 let studentsData = [];
 try {
+  const fs = require('fs');
+  const path = require('path');
   const studentDataPath = path.join(__dirname, '../student_data.json');
   if (fs.existsSync(studentDataPath)) {
     studentsData = JSON.parse(fs.readFileSync(studentDataPath, 'utf-8'));
@@ -97,114 +73,225 @@ try {
   console.error('Error loading student data:', error);
 }
 
-// Initialize CSV files
-[USERS_FILE, CHATS_FILE, MESSAGES_FILE, GROUPS_FILE, UNIVERSITY_GROUPS_FILE, ANNOUNCEMENTS_FILE].forEach(file => {
-  if (!fs.existsSync(file)) {
-    const headers = {
-      [USERS_FILE]: ['regNumber', 'password', 'hasChangedPassword'],
-      [CHATS_FILE]: ['chatId', 'user1', 'user2', 'lastMessage', 'lastTimestamp', 'unreadCount'],
-      [MESSAGES_FILE]: ['messageId', 'chatId', 'sender', 'content', 'timestamp', 'type', 'fileUrl'],
-      [GROUPS_FILE]: ['groupId', 'groupName', 'createdBy', 'members', 'createdAt', 'lastMessage', 'lastSender', 'lastTimestamp'],
-      [UNIVERSITY_GROUPS_FILE]: ['groupId', 'groupName', 'createdBy', 'members', 'createdAt', 'lastMessage', 'lastSender', 'lastTimestamp'],
-      [ANNOUNCEMENTS_FILE]: ['announcementId', 'message', 'postedBy', 'timestamp']
-    };
-    fs.writeFileSync(file, headers[file].join(',') + '\n');
-  }
-});
+// ==================== AUTH ROUTES ====================
 
-// Routes
-
-// Health check
-app.get('/api', (req, res) => {
-  res.json({ 
-    status: 'ok', 
-    message: 'LPU Live API',
-    students: studentsData.length,
-    timestamp: new Date().toISOString()
-  });
-});
-
-// Login
+// Login endpoint
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { username, password } = req.body;
 
     if (!username || !password) {
-      return res.status(400).json({ error: 'Username and password required' });
+      return res.status(400).json({ error: 'Username and password are required' });
     }
 
-    const users = readCSV(USERS_FILE);
-    let user = users.find(u => u.regNumber === username);
+    const { db } = await connectToDatabase();
+    const users = db.collection('users');
 
-    if (!user) {
-      user = {
-        regNumber: username,
-        password: 'password123',
-        hasChangedPassword: 'false'
+    // Check if user exists in database
+    let userCred = await users.findOne({ registrationNumber: username });
+
+    if (!userCred) {
+      // First time login - create user
+      const userData = studentsData.find(
+        student => student['Registration Number'] === username
+      );
+
+      if (!userData) {
+        return res.status(404).json({ error: 'Registration number not found' });
+      }
+
+      // Create user with hashed password
+      const hashedPassword = await bcrypt.hash(password, 10);
+      
+      userCred = {
+        registrationNumber: username,
+        password: hashedPassword,
+        name: userData.Name,
+        fatherName: userData["Father's Name"],
+        branch: userData.Branch,
+        gender: userData.Gender,
+        state: userData.State,
+        section: userData.Section,
+        cgpa: userData.CGPA,
+        hasChangedPassword: false,
+        createdAt: new Date()
       };
-      const headers = ['regNumber', 'password', 'hasChangedPassword'];
-      appendToCSV(USERS_FILE, headers, user);
+
+      await users.insertOne(userCred);
     }
 
-    if (password !== user.password) {
-      return res.status(401).json({ error: 'Invalid credentials' });
+    // Verify password
+    const validPassword = await bcrypt.compare(password, userCred.password);
+    
+    if (!validPassword) {
+      return res.status(401).json({ error: 'Invalid password' });
     }
 
-    const userData = studentsData.find(
-      s => s['Registration Number'] === username
-    );
-
-    if (!userData) {
-      return res.status(404).json({ error: 'User data not found' });
-    }
-
+    // Create token
     const token = jwt.sign(
       { username: username },
       JWT_SECRET,
-      { expiresIn: '24h' }
+      { expiresIn: '7d' }
     );
+
+    // Prepare user object
+    const user = {
+      registrationNumber: userCred.registrationNumber,
+      name: userCred.name,
+      fatherName: userCred.fatherName,
+      branch: userCred.branch,
+      gender: userCred.gender,
+      state: userCred.state,
+      hasChangedPassword: userCred.hasChangedPassword
+    };
 
     res.json({
       success: true,
       token,
-      user: {
-        regNumber: username,
-        name: userData['Name'],
-        fatherName: userData["Father's Name"],
-        branch: userData['Branch'],
-        gender: userData['Gender'],
-        state: userData['State'],
-        hasChangedPassword: user.hasChangedPassword === 'true'
-      }
+      user
     });
+
   } catch (error) {
     console.error('Login error:', error);
+    res.status(500).json({ error: 'Server error during login' });
+  }
+});
+
+// Change password endpoint
+app.post('/api/auth/change-password', authenticateToken, async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body;
+    const username = req.user.username;
+
+    const { db } = await connectToDatabase();
+    const users = db.collection('users');
+
+    const userCred = await users.findOne({ registrationNumber: username });
+
+    if (!userCred) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const validPassword = await bcrypt.compare(currentPassword, userCred.password);
+    
+    if (!validPassword) {
+      return res.status(401).json({ error: 'Current password is incorrect' });
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    
+    await users.updateOne(
+      { registrationNumber: username },
+      { 
+        $set: { 
+          password: hashedPassword,
+          hasChangedPassword: true,
+          passwordChangedAt: new Date()
+        }
+      }
+    );
+
+    res.json({ success: true, message: 'Password changed successfully' });
+
+  } catch (error) {
+    console.error('Change password error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// Get chats
-app.get('/api/chats', authenticateToken, (req, res) => {
+// ==================== CHAT ROUTES ====================
+
+// Get user's chats
+app.get('/api/chats', authenticateToken, async (req, res) => {
   try {
-    const username = req.user.regNumber;
-    const chats = readCSV(CHATS_FILE);
-    const userChats = chats.filter(chat => 
-      chat.user1 === username || chat.user2 === username
-    );
-    res.json(userChats);
+    const username = req.user.username;
+    const { db } = await connectToDatabase();
+    const chats = db.collection('chats');
+
+    const userChats = await chats.find({
+      participants: username
+    }).sort({ updatedAt: -1 }).toArray();
+
+    // Populate participant data
+    const enrichedChats = userChats.map(chat => {
+      const otherParticipant = chat.participants.find(p => p !== username);
+      const userData = studentsData.find(s => s['Registration Number'] === otherParticipant);
+      
+      return {
+        chatId: chat._id.toString(),
+        participantData: userData ? {
+          registrationNumber: userData['Registration Number'],
+          name: userData.Name,
+          branch: userData.Branch
+        } : null,
+        lastMessage: chat.lastMessage || {},
+        unreadCount: 0, // TODO: Implement unread count
+        updatedAt: chat.updatedAt
+      };
+    });
+
+    res.json(enrichedChats);
+
   } catch (error) {
     console.error('Get chats error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// Get messages
-app.get('/api/messages/:chatId', authenticateToken, (req, res) => {
+// Create or get chat
+app.post('/api/chats/create', authenticateToken, async (req, res) => {
+  try {
+    const { participants } = req.body;
+    const username = req.user.username;
+
+    if (!participants || participants.length !== 2) {
+      return res.status(400).json({ error: 'Invalid participants' });
+    }
+
+    const { db } = await connectToDatabase();
+    const chats = db.collection('chats');
+
+    // Check if chat already exists
+    let chat = await chats.findOne({
+      participants: { $all: participants }
+    });
+
+    if (!chat) {
+      // Create new chat
+      chat = {
+        participants,
+        lastMessage: null,
+        createdAt: new Date(),
+        updatedAt: new Date()
+      };
+
+      const result = await chats.insertOne(chat);
+      chat._id = result.insertedId;
+    }
+
+    res.json({ chatId: chat._id.toString() });
+
+  } catch (error) {
+    console.error('Create chat error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// ==================== MESSAGE ROUTES ====================
+
+// Get messages for a chat
+app.get('/api/messages/:chatId', authenticateToken, async (req, res) => {
   try {
     const { chatId } = req.params;
-    const messages = readCSV(MESSAGES_FILE);
-    const chatMessages = messages.filter(msg => msg.chatId === chatId);
+    const { db } = await connectToDatabase();
+    const messages = db.collection('messages');
+
+    const chatMessages = await messages.find({ chatId })
+      .sort({ timestamp: 1 })
+      .toArray();
+
     res.json(chatMessages);
+
   } catch (error) {
     console.error('Get messages error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -212,66 +299,109 @@ app.get('/api/messages/:chatId', authenticateToken, (req, res) => {
 });
 
 // Send message
-app.post('/api/messages/send', authenticateToken, (req, res) => {
+app.post('/api/messages', authenticateToken, async (req, res) => {
   try {
-    const { receiverId, content, type = 'text' } = req.body;
-    const sender = req.user.regNumber;
+    const { chatId, receiver, text, fileUrl, fileName, fileType, fileData } = req.body;
+    const sender = req.user.username;
 
-    const chatId = [sender, receiverId].sort().join('_');
-    const messageId = `msg_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const timestamp = new Date().toISOString();
+    const { db } = await connectToDatabase();
+    const messages = db.collection('messages');
+    const chats = db.collection('chats');
 
     const message = {
-      messageId,
       chatId,
       sender,
-      content,
-      timestamp,
-      type,
-      fileUrl: ''
+      receiver,
+      text: text || '',
+      fileUrl: fileUrl || null,
+      fileData: fileData || null, // Store base64 data
+      fileName: fileName || null,
+      fileType: fileType || null,
+      timestamp: new Date(),
+      delivered: false,
+      read: false
     };
 
-    const headers = ['messageId', 'chatId', 'sender', 'content', 'timestamp', 'type', 'fileUrl'];
-    appendToCSV(MESSAGES_FILE, headers, message);
+    const result = await messages.insertOne(message);
 
-    // Update or create chat
-    const chats = readCSV(CHATS_FILE);
-    const chatIndex = chats.findIndex(c => c.chatId === chatId);
-    
-    if (chatIndex >= 0) {
-      chats[chatIndex].lastMessage = content.substring(0, 50);
-      chats[chatIndex].lastTimestamp = timestamp;
-      const chatHeaders = ['chatId', 'user1', 'user2', 'lastMessage', 'lastTimestamp', 'unreadCount'];
-      writeCSV(CHATS_FILE, chatHeaders, chats);
-    } else {
-      const newChat = {
-        chatId,
-        user1: sender < receiverId ? sender : receiverId,
-        user2: sender < receiverId ? receiverId : sender,
-        lastMessage: content.substring(0, 50),
-        lastTimestamp: timestamp,
-        unreadCount: '0'
-      };
-      const chatHeaders = ['chatId', 'user1', 'user2', 'lastMessage', 'lastTimestamp', 'unreadCount'];
-      appendToCSV(CHATS_FILE, chatHeaders, newChat);
-    }
+    // Add the generated ID to the message object
+    message._id = result.insertedId;
+    message.messageId = result.insertedId.toString();
 
-    res.json({ success: true, message });
+    // Update chat's last message
+    await chats.updateOne(
+      { _id: new ObjectId(chatId) },
+      { 
+        $set: { 
+          lastMessage: {
+            text: text || fileName || 'File',
+            sender,
+            timestamp: message.timestamp
+          },
+          updatedAt: new Date()
+        }
+      }
+    );
+
+    res.json(message);
+
   } catch (error) {
-    console.error('Send message error:', error);
+    console.error('❌ Send message error:', error);
+    console.error('Error details:', error.message);
+    res.status(500).json({ 
+      error: 'Server error', 
+      message: error.message,
+      details: process.env.NODE_ENV === 'development' ? error.stack : undefined
+    });
+  }
+});
+
+// Mark messages as read
+app.post('/api/messages/read', authenticateToken, async (req, res) => {
+  try {
+    const { chatId } = req.body;
+    const username = req.user.username;
+
+    const { db } = await connectToDatabase();
+    const messages = db.collection('messages');
+
+    await messages.updateMany(
+      { 
+        chatId,
+        receiver: username,
+        read: false
+      },
+      { 
+        $set: { 
+          read: true,
+          readAt: new Date()
+        }
+      }
+    );
+
+    res.json({ success: true });
+
+  } catch (error) {
+    console.error('Mark read error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// Get groups
-app.get('/api/groups', authenticateToken, (req, res) => {
+// ==================== GROUP ROUTES ====================
+
+// Get user's groups
+app.get('/api/groups', authenticateToken, async (req, res) => {
   try {
-    const username = req.user.regNumber;
-    const groups = readCSV(GROUPS_FILE);
-    const userGroups = groups.filter(group => 
-      group.members.includes(username)
-    );
+    const username = req.user.username;
+    const { db } = await connectToDatabase();
+    const groups = db.collection('groups');
+
+    const userGroups = await groups.find({
+      members: username
+    }).sort({ updatedAt: -1 }).toArray();
+
     res.json(userGroups);
+
   } catch (error) {
     console.error('Get groups error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -279,40 +409,31 @@ app.get('/api/groups', authenticateToken, (req, res) => {
 });
 
 // Create group
-app.post('/api/groups/create', authenticateToken, (req, res) => {
+app.post('/api/groups/create', authenticateToken, async (req, res) => {
   try {
     const { groupName, members } = req.body;
-    const createdBy = req.user.regNumber;
+    const creator = req.user.username;
 
-    if (!groupName || !members || !Array.isArray(members) || members.length === 0) {
-      return res.status(400).json({ error: 'Group name and members are required' });
-    }
+    const { db } = await connectToDatabase();
+    const groups = db.collection('groups');
 
-    const allMembers = [...new Set([createdBy, ...members])];
-    const groupId = `group_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const createdAt = new Date().toISOString();
-
-    const groups = readCSV(GROUPS_FILE);
-    const newGroup = {
-      groupId,
+    const group = {
       groupName,
-      createdBy,
-      members: allMembers.join('|'),
-      createdAt,
-      lastMessage: '',
-      lastSender: '',
-      lastTimestamp: ''
+      members: [creator, ...members],
+      creator,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      lastMessage: null
     };
 
-    if (groups.length === 0) {
-      const headers = ['groupId', 'groupName', 'createdBy', 'members', 'createdAt', 'lastMessage', 'lastSender', 'lastTimestamp'];
-      writeCSV(GROUPS_FILE, headers, [newGroup]);
-    } else {
-      const headers = ['groupId', 'groupName', 'createdBy', 'members', 'createdAt', 'lastMessage', 'lastSender', 'lastTimestamp'];
-      appendToCSV(GROUPS_FILE, headers, newGroup);
-    }
+    const result = await groups.insertOne(group);
 
-    res.json({ groupId, ...newGroup, members: allMembers });
+    res.json({ 
+      success: true, 
+      groupId: result.insertedId.toString(),
+      group 
+    });
+
   } catch (error) {
     console.error('Create group error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -320,10 +441,26 @@ app.post('/api/groups/create', authenticateToken, (req, res) => {
 });
 
 // Get university groups
-app.get('/api/groups/university', authenticateToken, (req, res) => {
+app.get('/api/groups/university', authenticateToken, async (req, res) => {
   try {
-    const groups = readCSV(UNIVERSITY_GROUPS_FILE);
+    const username = req.user.username;
+    const { db } = await connectToDatabase();
+    const universityGroups = db.collection('university_groups');
+
+    // Only return groups where the user is a member OR is the creator
+    const groups = await universityGroups.find({
+      $or: [
+        { members: username },
+        { creator: username }
+      ]
+    })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    console.log(`📋 User ${username} has access to ${groups.length} university groups`);
+
     res.json(groups);
+
   } catch (error) {
     console.error('Get university groups error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -331,117 +468,257 @@ app.get('/api/groups/university', authenticateToken, (req, res) => {
 });
 
 // Create university group (admin only)
-app.post('/api/groups/university/create', authenticateToken, (req, res) => {
+app.post('/api/groups/university/create', authenticateToken, async (req, res) => {
   try {
-    const createdBy = req.user.regNumber;
-
-    if (createdBy !== ADMIN_REG_NUMBER) {
-      return res.status(403).json({ error: 'Only admin can create university groups' });
-    }
-
     const { groupName, members } = req.body;
+    const creator = req.user.username;
 
-    if (!groupName || !members || !Array.isArray(members)) {
-      return res.status(400).json({ error: 'Group name and members are required' });
+    console.log('🏛️ University group creation attempt:', { creator, groupName, members });
+
+    // Check if user is admin
+    if (creator !== ADMIN_REG_NUMBER) {
+      console.log('❌ Not admin:', creator, 'Expected:', ADMIN_REG_NUMBER);
+      return res.status(403).json({ error: 'Only admins can create university groups' });
     }
 
-    const allMembers = [...new Set([createdBy, ...members])];
-    const groupId = `ugroup_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const createdAt = new Date().toISOString();
+    if (!groupName || !groupName.trim()) {
+      return res.status(400).json({ error: 'Group name is required' });
+    }
 
-    const groups = readCSV(UNIVERSITY_GROUPS_FILE);
-    const newGroup = {
-      groupId,
-      groupName,
-      createdBy,
-      members: allMembers.join('|'),
-      createdAt,
-      lastMessage: '',
-      lastSender: '',
-      lastTimestamp: ''
+    if (!members || members.length === 0) {
+      return res.status(400).json({ error: 'At least one member is required' });
+    }
+
+    const { db } = await connectToDatabase();
+    const universityGroups = db.collection('university_groups');
+
+    const group = {
+      groupName: groupName.trim(),
+      members: members || [],
+      creator,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      lastMessage: null,
+      isUniversityGroup: true
     };
 
-    if (groups.length === 0) {
-      const headers = ['groupId', 'groupName', 'createdBy', 'members', 'createdAt', 'lastMessage', 'lastSender', 'lastTimestamp'];
-      writeCSV(UNIVERSITY_GROUPS_FILE, headers, [newGroup]);
-    } else {
-      const headers = ['groupId', 'groupName', 'createdBy', 'members', 'createdAt', 'lastMessage', 'lastSender', 'lastTimestamp'];
-      appendToCSV(UNIVERSITY_GROUPS_FILE, headers, newGroup);
+    const result = await universityGroups.insertOne(group);
+
+    console.log('✅ University group created:', result.insertedId.toString());
+
+    res.json({ 
+      success: true, 
+      groupId: result.insertedId.toString(),
+      group: {
+        ...group,
+        _id: result.insertedId
+      }
+    });
+
+  } catch (error) {
+    console.error('❌ Create university group error:', error);
+    res.status(500).json({ error: 'Server error: ' + error.message });
+  }
+});
+
+// ==================== GROUP MESSAGE ROUTES ====================
+
+// Get group messages
+app.get('/api/groups/:groupId/messages', authenticateToken, async (req, res) => {
+  try {
+    const { groupId } = req.params;
+    const { db } = await connectToDatabase();
+    
+    // Check both regular and university groups
+    const groups = db.collection('groups');
+    const universityGroups = db.collection('university_groups');
+    
+    let group = await groups.findOne({ _id: new ObjectId(groupId) });
+    if (!group) {
+      group = await universityGroups.findOne({ _id: new ObjectId(groupId) });
+    }
+    
+    if (!group) {
+      return res.status(404).json({ error: 'Group not found' });
     }
 
-    res.json({ groupId, ...newGroup, members: allMembers });
+    const messages = db.collection('group_messages');
+    const groupMessages = await messages.find({ groupId })
+      .sort({ timestamp: 1 })
+      .toArray();
+
+    res.json(groupMessages);
+
   } catch (error) {
-    console.error('Create university group error:', error);
+    console.error('Get group messages error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// Get announcements
-app.get('/api/announcements', authenticateToken, (req, res) => {
+// Send group message
+app.post('/api/groups/:groupId/messages', authenticateToken, async (req, res) => {
   try {
-    const announcements = readCSV(ANNOUNCEMENTS_FILE);
-    res.json(announcements);
+    const { groupId } = req.params;
+    const { text, fileUrl, fileName, fileType, fileData } = req.body;
+    const sender = req.user.username;
+
+    const { db } = await connectToDatabase();
+    
+    // Check both regular and university groups
+    const groups = db.collection('groups');
+    const universityGroups = db.collection('university_groups');
+    
+    let group = await groups.findOne({ _id: new ObjectId(groupId) });
+    let isUniversityGroup = false;
+    
+    if (!group) {
+      group = await universityGroups.findOne({ _id: new ObjectId(groupId) });
+      isUniversityGroup = true;
+    }
+    
+    if (!group) {
+      return res.status(404).json({ error: 'Group not found' });
+    }
+
+    // Verify user is a member
+    if (!group.members.includes(sender)) {
+      return res.status(403).json({ error: 'You are not a member of this group' });
+    }
+
+    const messages = db.collection('group_messages');
+    
+    const message = {
+      groupId,
+      sender,
+      text: text || '',
+      fileUrl: fileUrl || null,
+      fileData: fileData || null, // Store base64 data
+      fileName: fileName || null,
+      fileType: fileType || null,
+      timestamp: new Date(),
+      delivered: true,
+      read: false
+    };
+
+    const result = await messages.insertOne(message);
+    message._id = result.insertedId;
+    message.messageId = result.insertedId.toString();
+
+    // Update group's last message
+    const collection = isUniversityGroup ? universityGroups : groups;
+    await collection.updateOne(
+      { _id: new ObjectId(groupId) },
+      { 
+        $set: { 
+          lastMessage: {
+            text: text || fileName || 'File',
+            sender,
+            timestamp: message.timestamp
+          },
+          updatedAt: new Date()
+        }
+      }
+    );
+
+    res.json(message);
+
+  } catch (error) {
+    console.error('❌ Send group message error:', error);
+    console.error('Error details:', error.message);
+    res.status(500).json({ 
+      error: 'Server error', 
+      message: error.message,
+      details: process.env.NODE_ENV === 'development' ? error.stack : undefined
+    });
+  }
+});
+
+// ==================== ANNOUNCEMENT ROUTES ====================
+
+// Get announcements
+app.get('/api/announcements', authenticateToken, async (req, res) => {
+  try {
+    const { db } = await connectToDatabase();
+    const announcements = db.collection('announcements');
+
+    const allAnnouncements = await announcements.find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.json(allAnnouncements);
+
   } catch (error) {
     console.error('Get announcements error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// Post announcement (admin only)
-app.post('/api/announcements', authenticateToken, (req, res) => {
+// Create announcement (admin only)
+app.post('/api/announcements', authenticateToken, async (req, res) => {
   try {
-    const postedBy = req.user.regNumber;
+    const { text } = req.body;
+    const creator = req.user.username;
 
-    if (postedBy !== ADMIN_REG_NUMBER) {
-      return res.status(403).json({ error: 'Only admin can post announcements' });
+    // Check if user is admin
+    if (creator !== ADMIN_REG_NUMBER) {
+      return res.status(403).json({ error: 'Only admins can create announcements' });
     }
 
-    const { message } = req.body;
-
-    if (!message) {
-      return res.status(400).json({ error: 'Message is required' });
-    }
-
-    const announcementId = `ann_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const timestamp = new Date().toISOString();
+    const { db } = await connectToDatabase();
+    const announcements = db.collection('announcements');
 
     const announcement = {
-      announcementId,
-      message,
-      postedBy,
-      timestamp
+      text,
+      authorName: 'Admin',
+      authorRegNumber: creator,
+      createdAt: new Date()
     };
 
-    const headers = ['announcementId', 'message', 'postedBy', 'timestamp'];
-    appendToCSV(ANNOUNCEMENTS_FILE, headers, announcement);
+    const result = await announcements.insertOne(announcement);
 
-    res.json({ success: true, announcement });
+    res.json({ 
+      success: true, 
+      announcementId: result.insertedId.toString(),
+      announcement 
+    });
+
   } catch (error) {
-    console.error('Post announcement error:', error);
+    console.error('Create announcement error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// Search users
-app.get('/api/users/search', authenticateToken, (req, res) => {
+// ==================== USER ROUTES ====================
+
+// Get user by registration number
+app.get('/api/users/:regNumber', authenticateToken, async (req, res) => {
   try {
-    const { q } = req.query;
-    if (!q) {
-      return res.json([]);
+    const { regNumber } = req.params;
+    
+    const userData = studentsData.find(
+      student => student['Registration Number'] === regNumber
+    );
+
+    if (!userData) {
+      return res.status(404).json({ error: 'User not found' });
     }
 
-    const query = q.toLowerCase();
-    const results = studentsData.filter(student => 
-      student['Name'].toLowerCase().includes(query) ||
-      student['Registration Number'].toLowerCase().includes(query)
-    ).slice(0, 20);
+    res.json({
+      registrationNumber: userData['Registration Number'],
+      name: userData.Name,
+      fatherName: userData["Father's Name"],
+      branch: userData.Branch,
+      gender: userData.Gender,
+      state: userData.State,
+      section: userData.Section,
+      cgpa: userData.CGPA
+    });
 
-    res.json(results);
   } catch (error) {
-    console.error('Search users error:', error);
+    console.error('Get user error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// Export for Vercel
+// Export for Vercel serverless
 module.exports = app;

@@ -3,14 +3,16 @@ import { useSocket } from '../context/SocketContext'
 import { getApiUrl } from '../utils/api'
 import './ChatWindow.css'
 
-function ChatWindow({ activeChat, currentUser }) {
+function ChatWindow({ activeChat, currentUser, onBack, showSidebar }) {
   const [message, setMessage] = useState('')
   const [messages, setMessages] = useState([])
   const [uploading, setUploading] = useState(false)
   const [isTyping, setIsTyping] = useState(false)
+  const [lastMessageId, setLastMessageId] = useState(null)
   const messagesEndRef = useRef(null)
   const fileInputRef = useRef(null)
-  const { socket, onlineUsers } = useSocket()
+  const pollingIntervalRef = useRef(null)
+  const { socket, onlineUsers, isConnected } = useSocket()
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -32,18 +34,48 @@ function ChatWindow({ activeChat, currentUser }) {
     }
   }, [activeChat])
 
+  // Polling fallback when socket is not connected
+  useEffect(() => {
+    if (activeChat && activeChat.chatId) {
+      // Start polling for new messages every 2 seconds
+      pollingIntervalRef.current = setInterval(() => {
+        if (!isConnected) {
+          console.log('🔄 Polling for new messages (socket disconnected)')
+          loadMessages()
+        }
+      }, 2000)
+
+      return () => {
+        if (pollingIntervalRef.current) {
+          clearInterval(pollingIntervalRef.current)
+        }
+      }
+    }
+  }, [activeChat, isConnected])
+
   // Socket listeners
   useEffect(() => {
     if (socket && activeChat) {
-      socket.on('receive-message', (newMessage) => {
-        if (newMessage.chatId === activeChat.chatId) {
-          setMessages(prev => [...prev, newMessage])
+      const handleReceiveMessage = (newMessage) => {
+        console.log('📨 Received message:', newMessage)
+        // Check if message belongs to current chat
+        if (newMessage.chatId === activeChat.chatId || 
+            (newMessage.sender === activeChat.regNumber || newMessage.sender === activeChat.registrationNumber) ||
+            (newMessage.receiver === currentUser.registrationNumber)) {
+          setMessages(prev => {
+            // Avoid duplicates
+            const exists = prev.some(msg => msg._id === newMessage._id || msg.messageId === newMessage.messageId)
+            if (exists) return prev
+            return [...prev, newMessage]
+          })
           markMessagesAsRead()
         }
-      })
+      }
+
+      socket.on('receive-message', handleReceiveMessage)
 
       socket.on('message-sent', (sentMessage) => {
-        // Message confirmation
+        console.log('✅ Message sent confirmation:', sentMessage)
       })
 
       socket.on('message-read-receipt', ({ messageId, readAt }) => {
@@ -62,13 +94,13 @@ function ChatWindow({ activeChat, currentUser }) {
       })
 
       return () => {
-        socket.off('receive-message')
+        socket.off('receive-message', handleReceiveMessage)
         socket.off('message-sent')
         socket.off('message-read-receipt')
         socket.off('user-typing')
       }
     }
-  }, [socket, activeChat])
+  }, [socket, activeChat, currentUser])
 
   const loadMessages = async () => {
     try {
@@ -81,7 +113,17 @@ function ChatWindow({ activeChat, currentUser }) {
 
       if (response.ok) {
         const data = await response.json()
-        setMessages(data)
+        setMessages(prevMessages => {
+          // Only update if we have new messages
+          if (data.length !== prevMessages.length) {
+            const lastMsg = data[data.length - 1]
+            if (lastMsg && lastMsg._id !== lastMessageId) {
+              setLastMessageId(lastMsg._id)
+              return data
+            }
+          }
+          return prevMessages
+        })
       }
     } catch (error) {
       console.error('Error loading messages:', error)
@@ -182,11 +224,12 @@ function ChatWindow({ activeChat, currentUser }) {
             setMessages(prev => [...prev, newMessage])
             setMessage('')
             
-            // Emit via socket
+            // Emit via socket for real-time delivery
             if (socket) {
               socket.emit('send-message', {
-                ...newMessage,
-                receiver: activeChat.regNumber || activeChat.registrationNumber
+                chatId: activeChat.chatId,
+                to: activeChat.regNumber || activeChat.registrationNumber,
+                message: newMessage
               })
             }
           } else {
@@ -206,58 +249,127 @@ function ChatWindow({ activeChat, currentUser }) {
     const file = e.target.files[0]
     if (!file) return
 
+    // Check file size (max 2MB for base64 to avoid payload issues)
+    if (file.size > 2 * 1024 * 1024) {
+      alert('File size must be less than 2MB')
+      return
+    }
+
+    console.log('📎 Uploading file:', file.name, file.type, 'Size:', (file.size / 1024).toFixed(2), 'KB');
     setUploading(true)
     const token = localStorage.getItem('lpuLiveToken')
-    const formData = new FormData()
-    formData.append('file', file)
 
     try {
-      // Step 1: Upload file first
-      const uploadResponse = await fetch(getApiUrl('/api/upload'), {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`
-        },
-        body: formData
-      })
-
-      if (uploadResponse.ok) {
-        const fileData = await uploadResponse.json()
+      // Convert file to base64 for small files (images, PDFs)
+      const reader = new FileReader()
+      
+      reader.onload = async () => {
+        const base64Data = reader.result
+        console.log('📦 Base64 data length:', base64Data.length);
         
-        // Step 2: Send message with file info
-        const messageResponse = await fetch(getApiUrl('/api/messages'), {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`
-          },
-          body: JSON.stringify({
-            chatId: activeChat.chatId,
-            receiver: activeChat.regNumber || activeChat.registrationNumber,
-            text: '',
-            fileUrl: fileData.fileUrl,
-            fileName: fileData.fileName,
-            fileType: fileData.fileType
-          })
-        })
-
-        if (messageResponse.ok) {
-          const newMessage = await messageResponse.json()
-          setMessages(prev => [...prev, newMessage])
-          
-          // Emit via socket
-          if (socket) {
-            socket.emit('send-message', {
-              ...newMessage,
-              receiver: activeChat.regNumber || activeChat.registrationNumber
+        try {
+          // Send message with base64 file data
+          if (activeChat.isGroup && activeChat.groupId) {
+            console.log('📤 Sending to group:', activeChat.groupId);
+            // Send to group
+            const messageResponse = await fetch(`${import.meta.env.PROD ? '' : 'http://localhost:5000'}/api/groups/${activeChat.groupId}/messages`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+              },
+              body: JSON.stringify({
+                text: '',
+                fileData: base64Data,
+                fileName: file.name,
+                fileType: file.type
+              })
             })
+
+            console.log('📥 Group response status:', messageResponse.status);
+            
+            if (messageResponse.ok) {
+              const newMessage = await messageResponse.json()
+              console.log('✅ Group message saved:', newMessage);
+              setMessages(prev => [...prev, newMessage])
+              
+              // Emit via socket to all group members
+              if (socket) {
+                socket.emit('send-group-message', {
+                  ...newMessage,
+                  groupId: activeChat.groupId,
+                  members: activeChat.members
+                })
+              }
+            } else {
+              const errorData = await messageResponse.json().catch(() => ({}))
+              console.error('❌ Group message failed:', errorData);
+              throw new Error(errorData.error || 'Failed to send group message')
+            }
+          } else {
+            console.log('📤 Sending to personal chat:', activeChat.chatId);
+            // Send to personal chat
+            const messageResponse = await fetch(getApiUrl('/api/messages'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+              },
+              body: JSON.stringify({
+                chatId: activeChat.chatId,
+                receiver: activeChat.regNumber || activeChat.registrationNumber,
+                text: '',
+                fileData: base64Data,
+                fileName: file.name,
+                fileType: file.type
+              })
+            })
+
+            console.log('📥 Personal response status:', messageResponse.status);
+
+            if (messageResponse.ok) {
+              const newMessage = await messageResponse.json()
+              console.log('✅ Personal message saved:', newMessage);
+              setMessages(prev => [...prev, newMessage])
+              
+              // Emit via socket for real-time delivery
+              if (socket) {
+                socket.emit('send-message', {
+                  chatId: activeChat.chatId,
+                  to: activeChat.regNumber || activeChat.registrationNumber,
+                  message: newMessage
+                })
+              }
+            } else {
+              const errorData = await messageResponse.json().catch(() => ({}))
+              console.error('❌ Personal message failed:', errorData);
+              throw new Error(errorData.error || 'Failed to send message')
+            }
           }
+          
+          // Clear file input
+          if (fileInputRef.current) {
+            fileInputRef.current.value = ''
+          }
+          setUploading(false)
+        } catch (error) {
+          console.error('❌ Error sending file:', error)
+          alert('Failed to send file: ' + error.message)
+          setUploading(false)
         }
       }
+      
+      reader.onerror = () => {
+        console.error('❌ Error reading file')
+        alert('Failed to read file')
+        setUploading(false)
+      }
+      
+      reader.readAsDataURL(file)
+      
     } catch (error) {
-      console.error('Error uploading file:', error)
-      alert('Failed to upload file')
-    } finally {
+      console.error('❌ Error uploading file:', error)
+      alert('Failed to upload file: ' + error.message)
       setUploading(false)
     }
   }
@@ -273,15 +385,32 @@ function ChatWindow({ activeChat, currentUser }) {
   }
 
   const renderFilePreview = (msg) => {
-    if (!msg.fileUrl) return null
+    // Check for both fileUrl and fileData (base64)
+    if (!msg.fileUrl && !msg.fileData) return null
 
     const fileType = msg.fileType?.split('/')[0]
-    const baseUrl = import.meta.env.PROD ? '' : 'http://localhost:5000'
+    
+    // Use fileData (base64) if available, otherwise use fileUrl
+    const fileSource = msg.fileData || `${import.meta.env.PROD ? '' : 'http://localhost:5000'}${msg.fileUrl}`
 
     if (fileType === 'image') {
       return (
         <div className="file-preview">
-          <img src={`${baseUrl}${msg.fileUrl}`} alt={msg.fileName} />
+          <img src={fileSource} alt={msg.fileName} />
+        </div>
+      )
+    }
+
+    if (fileType === 'application' && msg.fileType?.includes('pdf')) {
+      return (
+        <div className="file-attachment pdf-file">
+          <div className="file-icon">�</div>
+          <div className="file-info">
+            <div className="file-name">{msg.fileName}</div>
+            <a href={fileSource} target="_blank" rel="noopener noreferrer" className="file-download">
+              Open PDF
+            </a>
+          </div>
         </div>
       )
     }
@@ -289,9 +418,12 @@ function ChatWindow({ activeChat, currentUser }) {
     return (
       <div className="file-attachment">
         <div className="file-icon">📎</div>
-        <a href={`${baseUrl}${msg.fileUrl}`} target="_blank" rel="noopener noreferrer">
-          {msg.fileName}
-        </a>
+        <div className="file-info">
+          <div className="file-name">{msg.fileName}</div>
+          <a href={fileSource} download={msg.fileName} className="file-download">
+            Download
+          </a>
+        </div>
       </div>
     )
   }
@@ -344,6 +476,9 @@ function ChatWindow({ activeChat, currentUser }) {
       {/* Chat Header */}
       <div className="chat-header">
         <div className="chat-header-left">
+          <button className="back-btn" onClick={onBack}>
+            ←
+          </button>
           <div className="chat-avatar-wrapper">
             <div className="chat-avatar">
               {activeChat.isGroup 
@@ -385,8 +520,6 @@ function ChatWindow({ activeChat, currentUser }) {
           </div>
         </div>
         <div className="chat-header-actions">
-          <button className="chat-action-btn" title="Call">📞</button>
-          <button className="chat-action-btn" title="Video Call">📹</button>
           <button className="chat-action-btn" title="Settings">⚙️</button>
         </div>
       </div>
